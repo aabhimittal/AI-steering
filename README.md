@@ -4,7 +4,9 @@ Four practical techniques for steering LLM applications, implemented against
 the Claude API: **Reasoning Enhancement**, **Context Window Management**,
 **Semantic Guardrails**, and **Model Routing**.
 
-🚀 **Try the live demo:** [Hugging Face Space](https://huggingface.co/spaces/abhimittal/ai-steering)
+🚀 **Try the demo:** [Hugging Face Space](https://huggingface.co/spaces/abhimittal/ai-steering) — runs free in simulated mode
+(local heuristics stand in for the Claude calls below); set `ANTHROPIC_API_KEY` and run the code
+in this repo directly for real model output.
 
 ## The four skills
 
