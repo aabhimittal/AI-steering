@@ -45,7 +45,10 @@ class FakeMessages:
         else:
             with self._lock:
                 content = self._responses.pop(0) if self._responses else [_Block(type="text", text="default response")]
-        return SimpleNamespace(content=content)
+        # Deterministic fake usage so cost-tracking code paths are exercisable.
+        output_chars = sum(len(b.text) + len(b.thinking) for b in content)
+        usage = SimpleNamespace(input_tokens=100, output_tokens=max(1, output_chars // 4))
+        return SimpleNamespace(content=content, usage=usage)
 
     def count_tokens(self, **kwargs: Any) -> SimpleNamespace:
         with self._lock:
