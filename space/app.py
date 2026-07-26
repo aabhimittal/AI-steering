@@ -14,14 +14,16 @@ import re
 
 import gradio as gr
 
-from ai_steering.guardrails import GuardrailConfig, _keyword_prefilter
+from ai_steering.costs import UsageTracker
+from ai_steering.guardrails import GuardrailConfig, _keyword_prefilter, redact_pii
 from ai_steering.routing import ROUTES
 
 BANNER = (
     "> 🔌 **Simulated mode** — this Space makes no live model calls, so no API key is needed. "
     "Where noted, a small local heuristic stands in for the Claude call the real "
-    "`ai_steering` function would make. The keyword prefilter in the Guardrails tab is the "
-    "actual production code, since it's designed to never need a model call."
+    "`ai_steering` function would make. The guardrail keyword prefilter, PII redaction, and "
+    "cost tracker tabs run the actual production code, since those are designed to never "
+    "need a model call."
 )
 
 # ---------------------------------------------------------------------------
@@ -199,6 +201,49 @@ def run_routing(prompt: str):
     return summary, "*In live mode, this is where the routed model's real answer would appear.*"
 
 
+# ---------------------------------------------------------------------------
+# Output Guardrails (PII redaction) — real production code, no model call.
+# ---------------------------------------------------------------------------
+
+def run_redaction(text: str):
+    if not text.strip():
+        raise gr.Error("Enter some text first.")
+    result = redact_pii(text)
+    if result.clean:
+        return text, "✅ No PII found — text is clean."
+    summary = ", ".join(f"{count}× {label}" for label, count in result.found.items())
+    return result.text, f"🔒 Redacted (real code, no model call): {summary}"
+
+
+# ---------------------------------------------------------------------------
+# Cost Tracking — real production code; the traffic mix is what you simulate.
+# ---------------------------------------------------------------------------
+
+def run_costs(n_simple: int, n_moderate: int, n_complex: int, in_tok: int, out_tok: int):
+    tracker = UsageTracker()
+    for model, count in [
+        (ROUTES["simple"], int(n_simple)),
+        (ROUTES["moderate"], int(n_moderate)),
+        (ROUTES["complex"], int(n_complex)),
+    ]:
+        for _ in range(count):
+            tracker.record(model, int(in_tok), int(out_tok))
+
+    if not tracker.per_model:
+        raise gr.Error("Add at least one request to the mix.")
+
+    report = tracker.report()
+    lines = ["| model | requests | input tok | output tok |", "|---|---|---|---|"]
+    for model, usage in report.per_model.items():
+        lines.append(f"| {model} | {usage.requests} | {usage.input_tokens:,} | {usage.output_tokens:,} |")
+    table = "\n".join(lines)
+    verdict = (
+        f"**Routed spend: ${report.total_cost:.4f}** &nbsp;·&nbsp; all-Opus baseline: ${report.baseline_cost:.4f} "
+        f"&nbsp;·&nbsp; **saved ${report.savings:.4f} ({report.savings_pct:.0f}%)**"
+    )
+    return table, verdict
+
+
 with gr.Blocks(title="AI Steering") as demo:
     gr.Markdown("# Core AI Steering Skills\n" + BANNER)
 
@@ -244,6 +289,39 @@ with gr.Blocks(title="AI Steering") as demo:
         m_summary = gr.Markdown()
         m_answer = gr.Markdown()
         m_button.click(run_routing, inputs=[m_prompt], outputs=[m_summary, m_answer])
+
+    with gr.Tab("Output Guardrails (PII)"):
+        gr.Markdown(
+            "**Real production code** — `redact_pii` scrubs emails, SSNs, card numbers, phone numbers, "
+            "and IPs from model responses with pure regex. No model call, so it runs on every response for free."
+        )
+        p_text = gr.Textbox(
+            label="Model response to scrub",
+            value="Sure! Contact Jane at jane.doe@example.com or (555) 123-4567. Her SSN is 123-45-6789.",
+            lines=3,
+        )
+        p_button = gr.Button("Redact")
+        p_output = gr.Textbox(label="Redacted text", interactive=False)
+        p_summary = gr.Markdown()
+        p_button.click(run_redaction, inputs=[p_text], outputs=[p_output, p_summary])
+
+    with gr.Tab("Cost Tracking"):
+        gr.Markdown(
+            "**Real production code** — `UsageTracker` prices a traffic mix at each tier's published rates "
+            "and shows what the same traffic would cost if everything went to Opus. Adjust the mix and see "
+            "what routing is worth."
+        )
+        with gr.Row():
+            k_simple = gr.Number(label=f"Simple requests → {ROUTES['simple']}", value=70)
+            k_moderate = gr.Number(label=f"Moderate → {ROUTES['moderate']}", value=25)
+            k_complex = gr.Number(label=f"Complex → {ROUTES['complex']}", value=5)
+        with gr.Row():
+            k_in = gr.Number(label="Avg input tokens/request", value=1500)
+            k_out = gr.Number(label="Avg output tokens/request", value=500)
+        k_button = gr.Button("Compute savings")
+        k_table = gr.Markdown()
+        k_verdict = gr.Markdown()
+        k_button.click(run_costs, inputs=[k_simple, k_moderate, k_complex, k_in, k_out], outputs=[k_table, k_verdict])
 
 if __name__ == "__main__":
     demo.launch()

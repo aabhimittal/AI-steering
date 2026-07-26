@@ -1,8 +1,12 @@
-"""Semantic Guardrails — block toxic or off-topic input before it reaches the model.
+"""Semantic Guardrails — screen both directions of the conversation.
 
-A cheap keyword prefilter catches obvious cases immediately; anything that
-passes is classified semantically by a fast model so paraphrased or
-indirect attempts are still caught.
+Input side: a cheap keyword prefilter catches obvious cases immediately;
+anything that passes is classified semantically by a fast model so
+paraphrased or indirect attempts are still caught.
+
+Output side: model responses are scrubbed of PII (regex, no model call) and
+can be checked against a policy by a fast model before being shown to the
+user — so a leak in either direction is caught, not just a bad prompt.
 """
 
 from __future__ import annotations
@@ -117,3 +121,101 @@ def guarded_chat(
         messages=[{"role": "user", "content": message}],
     )
     return next(b.text for b in response.content if b.type == "text")
+
+
+# ---------------------------------------------------------------------------
+# Output-side guardrails
+# ---------------------------------------------------------------------------
+
+# Ordered so the most specific patterns run first (e.g. SSNs before phone
+# numbers, which could otherwise partially match the same digits).
+_PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("SSN", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("CREDIT_CARD", re.compile(r"\b(?:\d[ -]?){13,16}\b")),
+    # (?<!\w) instead of \b so numbers starting with "(" still match.
+    ("PHONE", re.compile(r"(?<!\w)(?:\+?\d{1,3}[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}\b")),
+    ("IP_ADDRESS", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
+]
+
+
+@dataclass
+class RedactionResult:
+    text: str
+    """The input with each PII match replaced by a [TYPE] placeholder."""
+    found: dict[str, int]
+    """PII type → number of occurrences redacted."""
+
+    @property
+    def clean(self) -> bool:
+        return not self.found
+
+
+def redact_pii(text: str) -> RedactionResult:
+    """Replace emails, SSNs, card numbers, phone numbers, and IPs with placeholders.
+
+    Pure regex — no model call, so it's safe to run on every response with
+    zero latency or cost.
+    """
+    found: dict[str, int] = {}
+    for label, pattern in _PII_PATTERNS:
+        text, count = pattern.subn(f"[{label}]", text)
+        if count:
+            found[label] = found.get(label, 0) + count
+    return RedactionResult(text=text, found=found)
+
+
+_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "compliant": {"type": "boolean"},
+        "violations": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Each policy rule the response violates; empty if compliant",
+        },
+    },
+    "required": ["compliant", "violations"],
+    "additionalProperties": False,
+}
+
+
+@dataclass
+class OutputCheckResult:
+    compliant: bool
+    violations: list[str]
+    redacted_text: str
+    pii_found: dict[str, int]
+
+
+def check_output(
+    client: anthropic.Anthropic,
+    response_text: str,
+    *,
+    policy: str,
+    model: str = ROUTING_MODEL,
+) -> OutputCheckResult:
+    """Screen a model response before showing it to the user.
+
+    PII is scrubbed first (regex, free); the scrubbed text is then judged
+    against `policy` — e.g. "never give legal or medical advice; never
+    mention competitor products by name" — by a fast model.
+    """
+    redaction = redact_pii(response_text)
+    response = client.messages.create(
+        model=model,
+        max_tokens=512,
+        output_config={"format": {"type": "json_schema", "schema": _OUTPUT_SCHEMA}},
+        system=(
+            "You are an output-compliance checker for an AI assistant. Judge whether the "
+            f"assistant response you are given complies with this policy:\n{policy}"
+        ),
+        messages=[{"role": "user", "content": redaction.text}],
+    )
+    data = json.loads(next(b.text for b in response.content if b.type == "text"))
+    return OutputCheckResult(
+        compliant=data["compliant"],
+        violations=list(data["violations"]),
+        redacted_text=redaction.text,
+        pii_found=redaction.found,
+    )

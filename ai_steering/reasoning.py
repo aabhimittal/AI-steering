@@ -40,6 +40,18 @@ class ToTResult:
     best: ToTBranch
 
 
+@dataclass
+class SelfConsistencyResult:
+    answer: str
+    """The majority-vote answer."""
+    votes: dict[str, int]
+    """Normalized answer → how many samples produced it."""
+    samples: list[str]
+    """Every raw sampled answer, in completion order."""
+    agreement: float
+    """Fraction of samples that agree with the winning answer (0.0–1.0)."""
+
+
 def chain_of_thought(
     client: anthropic.Anthropic,
     question: str,
@@ -165,3 +177,79 @@ def tree_of_thoughts(
 
     best = max(branches, key=lambda b: b.score)
     return ToTResult(branches=branches, best=best)
+
+
+_ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "description": "The final answer only — short and canonical, no working shown"},
+    },
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+
+
+def _normalize_answer(answer: str) -> str:
+    """Canonicalize an answer so trivially-different phrasings vote together."""
+    return " ".join(answer.strip().lower().rstrip(".!").split())
+
+
+def _sample_answer(client: anthropic.Anthropic, question: str, model: str, effort: Effort, sample_index: int) -> str:
+    response = client.messages.create(
+        model=model,
+        max_tokens=2048,
+        output_config={
+            "effort": effort,
+            "format": {"type": "json_schema", "schema": _ANSWER_SCHEMA},
+        },
+        system=(
+            "Reason through the problem independently and give only your final answer. "
+            f"This is independent attempt #{sample_index + 1}; do not hedge — commit to one answer."
+        ),
+        messages=[{"role": "user", "content": question}],
+    )
+    data = json.loads(next(b.text for b in response.content if b.type == "text"))
+    return data["answer"]
+
+
+def self_consistency(
+    client: anthropic.Anthropic,
+    question: str,
+    *,
+    num_samples: int = 5,
+    model: str = DEFAULT_MODEL,
+    effort: Effort = "medium",
+) -> SelfConsistencyResult:
+    """Sample `num_samples` independent answers in parallel and majority-vote.
+
+    A single reasoning chain can go wrong at any step; independent chains
+    rarely go wrong the *same* way, so the modal answer is much more reliable
+    than any one sample. `agreement` doubles as a confidence signal — low
+    agreement means the question deserves escalation to a stronger method
+    (e.g. `tree_of_thoughts`) or a human.
+    """
+    if num_samples < 2:
+        raise ValueError("self_consistency needs at least 2 samples to vote")
+
+    with ThreadPoolExecutor(max_workers=num_samples) as pool:
+        samples = list(
+            pool.map(
+                lambda i: _sample_answer(client, question, model, effort, i),
+                range(num_samples),
+            )
+        )
+
+    votes: dict[str, int] = {}
+    canonical: dict[str, str] = {}
+    for sample in samples:
+        key = _normalize_answer(sample)
+        votes[key] = votes.get(key, 0) + 1
+        canonical.setdefault(key, sample)  # keep the first raw phrasing per bucket
+
+    winner_key = max(votes, key=lambda k: votes[k])
+    return SelfConsistencyResult(
+        answer=canonical[winner_key],
+        votes=votes,
+        samples=samples,
+        agreement=votes[winner_key] / num_samples,
+    )
